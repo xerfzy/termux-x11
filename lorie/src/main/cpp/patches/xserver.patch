@@ -331,11 +331,13 @@
  /* Flip pixmap for window, return false if it didn't happen.
   *
   * Like present_flip_ptr, additionally with:
-@@ -144,6 +147,7 @@
+@@ -144,6 +147,9 @@
      uint32_t                            capabilities;
      present_check_flip_ptr              check_flip;
      present_flip_ptr                    flip;
 +    present_after_flip_ptr              after_flip;
++    /* Shows the pixmap over the root window instead of copying it there. Takes over the idle notification then. */
++    Bool                                (*overlay) (struct present_vblank *vblank);
      present_unflip_ptr                  unflip;
      present_check_flip2_ptr             check_flip2;
  
@@ -349,6 +351,16 @@
  
      screen_priv->re_execute(vblank);
  }
+@@ -116,6 +118,9 @@
+         return;
+     }
+ 
++    if (screen_priv->info && screen_priv->info->overlay && screen_priv->info->overlay(vblank))
++        return;
++
+     present_copy_region(&window->drawable, vblank->pixmap, vblank->update, vblank->x_off, vblank->y_off);
+ 
+     /* present_copy_region sticks the region into a scratch GC,
 +++ ./present/present_priv.h
 @@ -24,6 +24,7 @@
  #define _PRESENT_PRIV_H_

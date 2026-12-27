@@ -946,6 +946,12 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
         pthread_mutex_unlock(&lock);
         return;
     }
+    if (!overlaysAttached()) {
+        // The picture of a window has just arrived. Without it the window would be missing for a frame.
+        drawRequested = TRUE;
+        pthread_mutex_unlock(&lock);
+        return;
+    }
     if (drawRequested)
         lorieSyncRootForGpu(desc->id);
     drawRequested = FALSE;
@@ -964,9 +970,10 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
                (sourceLeft + sourceWidth) / (float) desc->width * xfactor,
                (sourceTop + sourceHeight) / (float) desc->height * yfactor,
                LorieBuffer_isRgba(buffer));
+    bool overlaysShown = drawOverlays(sourceLeft, sourceTop, sourceWidth, sourceHeight);
     // glTexSubImage2D reads the pixels before it returns, so an fd-backed root is free for the X server
     // right after the upload and there is nothing to wait for. Other buffers are read by the GPU directly.
-    fence = LorieBuffer_needsUpload(buffer) ?EGL_NO_SYNC_KHR :eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
+    fence = LorieBuffer_needsUpload(buffer) && !overlaysShown ?EGL_NO_SYNC_KHR :eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
     glFlush();
 
     // Wait until root window drawing is finished before giving control back to X server
@@ -995,6 +1002,44 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
 
     updateCursor();
     renderedFrames++;
+}
+
+// Tells if none of the windows waits for its picture to be attached to GL. Called with `lock` held.
+bool Renderer::overlaysAttached() {
+    bool attached = true;
+    pthread_spin_lock(&bufferLock);
+    for (auto& overlay : overlays)
+        if (overlay.id && LorieBufferList_findById(&addedBuffers, overlay.id))
+            attached = false;
+    pthread_spin_unlock(&bufferLock);
+    return attached;
+}
+
+// Draws the windows which are shown without being copied to the root window. Called with `lock` held.
+bool Renderer::drawOverlays(float sourceLeft, float sourceTop, float sourceWidth, float sourceHeight) {
+    bool shown = false;
+    for (auto& overlay : overlays) {
+        if (!overlay.id)
+            continue;
+
+        pthread_spin_lock(&bufferLock);
+        LorieBuffer *buffer = LorieBufferList_findById(&buffers, overlay.id);
+        pthread_spin_unlock(&bufferLock);
+        if (!buffer)
+            continue;
+
+        const LorieBuffer_Desc *desc = LorieBuffer_description(buffer);
+        LorieBuffer_bindTexture(buffer);
+        LorieBuffer_waitFence(buffer);
+        drawRegion(0, ((float) overlay.x - sourceLeft) / sourceWidth * 2.f - 1.f,
+                   ((float) overlay.y - sourceTop) / sourceHeight * 2.f - 1.f,
+                   ((float) (overlay.x + overlay.width) - sourceLeft) / sourceWidth * 2.f - 1.f,
+                   ((float) (overlay.y + overlay.height) - sourceTop) / sourceHeight * 2.f - 1.f,
+                   0.f, 0.f, (float) desc->width / (float) desc->stride,
+                   (float) desc->height / (float) LorieBuffer_textureRows(buffer), LorieBuffer_isRgba(buffer));
+        shown = true;
+    }
+    return shown;
 }
 
 void Renderer::uploadDamagedRows(LorieBuffer* buffer) {

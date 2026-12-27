@@ -92,6 +92,21 @@ typedef struct {
     uint64_t current_msc;
 
     Bool requestLockHeld;
+
+    // Windows whose picture the renderer draws over the root window, the same slots as in state->overlays
+    struct {
+        WindowPtr window;
+        PixmapPtr pixmap;
+        present_fence_ptr idleFence;
+        CARD32 serial;
+        BoxRec box;
+        Bool copied; // the root window has this picture too
+    } overlays[8];
+    int numOverlays;
+    Bool copyingOverlay;
+    UnrealizeWindowProcPtr UnrealizeWindow;
+    SourceValidateProcPtr SourceValidate;
+    GetImageProcPtr GetImage;
 } lorieScreenInfo;
 
 ScreenPtr pScreenPtr;
@@ -472,6 +487,7 @@ static miPointerScreenFuncRec loriePointerCursorFuncs = {
 
 static void loriePerformVblanks(void);
 static void lorieFinishFlip(void);
+static void lorieCheckOverlays(void);
 static void lorieCollectDamage(void);
 
 static void lorieRequestLockTake(void) {
@@ -512,6 +528,7 @@ void ddxRequestDone(void) {
     if (!pvfb || !pvfb->state)
         return;
 
+    lorieCheckOverlays();
     lorieRequestLockRelease();
 }
 
@@ -796,6 +813,10 @@ void lorieChoreographerFrameCallback(__unused long t, AChoreographer* d) {
     }
 }
 
+static Bool lorieUnrealizeWindow(WindowPtr window);
+static void lorieSourceValidate(DrawablePtr drawable, int x, int y, int width, int height, unsigned int subWindowMode);
+static void lorieGetImage(DrawablePtr drawable, int x, int y, int w, int h, unsigned int format, unsigned long planeMask, char *data);
+
 static Bool lorieScreenInit(ScreenPtr pScreen, unused int argc, unused char **argv) {
     static int eventFd = -1;
     pScreenPtr = pScreen;
@@ -830,6 +851,12 @@ static Bool lorieScreenInit(ScreenPtr pScreen, unused int argc, unused char **ar
     pvfb->SetWindowPixmap = pScreenPtr->SetWindowPixmap;
     pScreen->CloseScreen = lorieCloseScreen;
     pScreen->SetWindowPixmap = lorieSetWindowPixmap;
+    pvfb->UnrealizeWindow = pScreen->UnrealizeWindow;
+    pScreen->UnrealizeWindow = lorieUnrealizeWindow;
+    pvfb->SourceValidate = pScreen->SourceValidate;
+    pScreen->SourceValidate = lorieSourceValidate;
+    pvfb->GetImage = pScreen->GetImage;
+    pScreen->GetImage = lorieGetImage;
     lorieRenderInit(pScreen);
 
     ShmRegisterFbFuncs(pScreen);
@@ -1008,6 +1035,166 @@ void loriePresentUnflip(__unused ScreenPtr screen, uint64_t event_id) {
     present_event_notify(event_id, 0, 0);
 }
 
+// Tells the renderer what to draw at the given slot. Once this returns the buffer shown there before is free.
+static void lorieShowOverlay(int n, uint64_t id) {
+    BoxPtr box = &pvfb->overlays[n].box;
+    if (!pvfb->requestLockHeld)
+        pthread_mutex_lock(&pvfb->state->lock);
+    pvfb->state->overlays[n].id = id;
+    pvfb->state->overlays[n].x = box->x1;
+    pvfb->state->overlays[n].y = box->y1;
+    pvfb->state->overlays[n].width = box->x2 - box->x1;
+    pvfb->state->overlays[n].height = box->y2 - box->y1;
+    pvfb->state->drawRequested = TRUE;
+    if (!pvfb->requestLockHeld)
+        pthread_mutex_unlock(&pvfb->state->lock);
+}
+
+static void lorieReleaseOverlayPixmap(WindowPtr window, PixmapPtr pixmap, CARD32 serial, present_fence_ptr idleFence) {
+    present_pixmap_idle(pixmap, window, serial, idleFence);
+    present_fence_destroy(idleFence);
+    dixDestroyPixmap(pixmap, pixmap->drawable.id);
+}
+
+// Puts the picture where it would have been without the overlay
+static void lorieCopyOverlay(int n) {
+    WindowPtr window = pvfb->overlays[n].window;
+    if (pvfb->overlays[n].copied || !window->viewable || pScreenPtr->GetWindowPixmap(window) != pScreenPtr->GetScreenPixmap(pScreenPtr))
+        return;
+
+    pvfb->copyingOverlay = TRUE;
+    present_copy_region(&window->drawable, pvfb->overlays[n].pixmap, NULL, 0, 0);
+    pvfb->copyingOverlay = FALSE;
+    pvfb->overlays[n].copied = TRUE;
+}
+
+static void lorieRemoveOverlay(int n, Bool copy) {
+    if (copy)
+        lorieCopyOverlay(n);
+    lorieShowOverlay(n, 0);
+    lorieReleaseOverlayPixmap(pvfb->overlays[n].window, pvfb->overlays[n].pixmap, pvfb->overlays[n].serial, pvfb->overlays[n].idleFence);
+    memset(&pvfb->overlays[n], 0, sizeof(pvfb->overlays[n]));
+    pvfb->numOverlays--;
+}
+
+// Only a window which is part of the root window and which nothing covers can be drawn over it
+static Bool lorieCanOverlay(WindowPtr window, PixmapPtr pixmap, BoxPtr box) {
+    DrawablePtr d = &window->drawable;
+    BoxRec visible = { max(d->x, 0), max(d->y, 0), min(d->x + d->width, pScreenPtr->width), min(d->y + d->height, pScreenPtr->height) };
+    BoxPtr clip = RegionExtents(&window->clipList);
+
+    *box = (BoxRec) { d->x, d->y, d->x + d->width, d->y + d->height };
+    return window->viewable && pScreenPtr->GetWindowPixmap(window) == pScreenPtr->GetScreenPixmap(pScreenPtr)
+            && pixmap->drawable.width == d->width && pixmap->drawable.height == d->height && pixmap->drawable.depth == d->depth
+            && visible.x1 < visible.x2 && visible.y1 < visible.y2 && RegionNumRects(&window->clipList) == 1
+            && clip->x1 == visible.x1 && clip->y1 == visible.y1 && clip->x2 == visible.x2 && clip->y2 == visible.y2;
+}
+
+// Something may have moved, resized or covered the windows since the last call
+static void lorieCheckOverlays(void) {
+    BoxRec box;
+    if (!pvfb->numOverlays || !pScreenPtr || pvfb->copyingOverlay)
+        return;
+
+    for (int n = 0; n < ARRAY_SIZE(pvfb->overlays); n++) {
+        if (!pvfb->overlays[n].window)
+            continue;
+
+        if (!lorieCanOverlay(pvfb->overlays[n].window, pvfb->overlays[n].pixmap, &box) || memcmp(&box, &pvfb->overlays[n].box, sizeof(box)) != 0) {
+            pvfb->overlays[n].copied = FALSE; // the old place does not count
+            lorieRemoveOverlay(n, TRUE);
+        }
+    }
+}
+
+// Shows the pixmap of a window without copying it. The client gets it back when the next one is shown.
+static Bool loriePresentOverlay(present_vblank_ptr vblank) {
+    LoriePixmapPriv* priv = LORIE_PIXMAP_PRIV_FROM_PIXMAP(vblank->pixmap);
+    WindowPtr window = vblank->window;
+    int slot = -1;
+    BoxRec box;
+
+    for (int n = 0; n < ARRAY_SIZE(pvfb->overlays); n++) {
+        if (pvfb->overlays[n].window == window) {
+            slot = n;
+            break;
+        }
+        if (slot < 0 && !pvfb->overlays[n].window)
+            slot = n;
+    }
+    if (slot < 0)
+        return FALSE;
+
+    if (vblank->valid || vblank->x_off || vblank->y_off || vblank->release_syncobj || !priv || !priv->buffer || priv->mem || !priv->imported
+        || !lorieCanOverlay(window, vblank->pixmap, &box) || !LorieBuffer_canImport(priv->buffer)) {
+        if (pvfb->overlays[slot].window)
+            lorieRemoveOverlay(slot, TRUE); // the picture may be only partly replaced
+        return FALSE;
+    }
+
+    WindowPtr oldWindow = pvfb->overlays[slot].window;
+    PixmapPtr oldPixmap = pvfb->overlays[slot].pixmap;
+    present_fence_ptr oldFence = pvfb->overlays[slot].idleFence;
+    CARD32 oldSerial = pvfb->overlays[slot].serial;
+
+    pvfb->overlays[slot].window = window;
+    pvfb->overlays[slot].pixmap = vblank->pixmap;
+    pvfb->overlays[slot].pixmap->refcnt++;
+    pvfb->overlays[slot].idleFence = vblank->idle_fence;
+    pvfb->overlays[slot].serial = vblank->serial;
+    pvfb->overlays[slot].box = box;
+    pvfb->overlays[slot].copied = FALSE;
+    vblank->idle_fence = NULL;
+
+    lorieRegisterBuffer(priv->buffer);
+    lorieShowOverlay(slot, LorieBuffer_description(priv->buffer)->id);
+    if (oldWindow)
+        lorieReleaseOverlayPixmap(oldWindow, oldPixmap, oldSerial, oldFence);
+    else
+        pvfb->numOverlays++;
+    return TRUE;
+}
+
+static Bool lorieUnrealizeWindow(WindowPtr window) {
+    Bool ret;
+    for (int n = 0; pvfb->numOverlays && n < ARRAY_SIZE(pvfb->overlays); n++)
+        if (pvfb->overlays[n].window == window)
+            lorieRemoveOverlay(n, FALSE);
+
+    pScreenPtr->UnrealizeWindow = pvfb->UnrealizeWindow;
+    ret = pScreenPtr->UnrealizeWindow(window);
+    pvfb->UnrealizeWindow = pScreenPtr->UnrealizeWindow;
+    pScreenPtr->UnrealizeWindow = lorieUnrealizeWindow;
+    return ret;
+}
+
+// Somebody is going to read from the root window
+static void lorieCopyOverlays(DrawablePtr drawable) {
+    if (!pvfb->numOverlays || pvfb->copyingOverlay || (drawable->type != DRAWABLE_WINDOW && drawable != &pScreenPtr->GetScreenPixmap(pScreenPtr)->drawable))
+        return;
+
+    for (int n = 0; n < ARRAY_SIZE(pvfb->overlays); n++)
+        if (pvfb->overlays[n].window)
+            lorieCopyOverlay(n);
+}
+
+static void lorieSourceValidate(DrawablePtr drawable, int x, int y, int width, int height, unsigned int subWindowMode) {
+    lorieCopyOverlays(drawable);
+    pScreenPtr->SourceValidate = pvfb->SourceValidate;
+    if (pScreenPtr->SourceValidate)
+        pScreenPtr->SourceValidate(drawable, x, y, width, height, subWindowMode);
+    pvfb->SourceValidate = pScreenPtr->SourceValidate;
+    pScreenPtr->SourceValidate = lorieSourceValidate;
+}
+
+static void lorieGetImage(DrawablePtr drawable, int x, int y, int w, int h, unsigned int format, unsigned long planeMask, char *data) {
+    lorieCopyOverlays(drawable);
+    pScreenPtr->GetImage = pvfb->GetImage;
+    pScreenPtr->GetImage(drawable, x, y, w, h, format, planeMask, data);
+    pvfb->GetImage = pScreenPtr->GetImage;
+    pScreenPtr->GetImage = lorieGetImage;
+}
+
 static struct present_screen_info loriePresentInfo = {
         .capabilities = PresentCapabilityAsync,
         .get_crtc = loriePresentGetCrtc,
@@ -1021,6 +1208,7 @@ static struct present_screen_info loriePresentInfo = {
         .flip = loriePresentFlip,
         .after_flip = loriePresentAfterFlip,
         .unflip = loriePresentUnflip,
+        .overlay = loriePresentOverlay,
 };
 
 void exaDDXDriverInit(__unused ScreenPtr pScreen) {}

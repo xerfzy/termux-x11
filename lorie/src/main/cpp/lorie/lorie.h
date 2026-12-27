@@ -169,6 +169,12 @@ struct lorie_renderer_state {
     /* ID of root window texture to be drawn. */
     uint64_t rootWindowTextureID;
 
+    /* Pictures of windows, drawn over the root window. They do not cover each other. Free if id is 0, guarded by `lock` */
+    struct {
+        uint64_t id;
+        int32_t x, y, width, height;
+    } overlays[8];
+
     /* A signal to renderer to update root window texture content from shared fragment if needed */
     volatile uint8_t drawRequested;
 
@@ -335,6 +341,8 @@ struct Renderer : lorie_renderer_state {
     bool cursorNeedsRedraw() const;
     void redrawLocked(bool* waitingForBuffers);
     void uploadDamagedRows(LorieBuffer* buffer);
+    bool overlaysAttached();
+    bool drawOverlays(float sourceLeft, float sourceTop, float sourceWidth, float sourceHeight);
     bool shouldWait(bool* waitingForBuffers);
     void threadLoop();
     void bindTexture(GLuint id) const;
