@@ -1,6 +1,16 @@
 
 # Termux:X11
 
+> **This is a fork.** The branch `direct-display` shows pictures from the GPU without copying them with the CPU, over the whole screen and in smaller windows, on phones with a Qualcomm Adreno GPU.
+>
+> - Based on Termux:X11 1.03.03, commit `f380e28`.
+> - Tested on one phone only: OnePlus Nord (Adreno 620), Android 16, programs in a Debian 13 container.
+> - The app alone is not enough: it needs a Vulkan driver which shares its pictures as dma-bufs. Mesa's Turnip on KGSL needs changes for that too; the tests used a patched Mesa 26.3.3.
+> - Known limit: what a program draws without the GPU into the same window may be hidden or overwritten.
+> - Open question: whole-screen programs which do not wait for the screen sometimes fell to about a third of their speed. The cause is not known.
+>
+> Please report problems with this branch here, not to the Termux:X11 developers.
+
 [![Nightly build](https://github.com/termux/termux-x11/actions/workflows/debug_build.yml/badge.svg?branch=master)](https://github.com/termux/termux-x11/actions/workflows/debug_build.yml) [![Join the chat at https://gitter.im/termux/termux](https://badges.gitter.im/termux/termux.svg)](https://gitter.im/termux/termux) [![Join the Termux discord server](https://img.shields.io/discord/641256914684084234?label=&logo=discord&logoColor=ffffff&color=5865F2)](https://discord.gg/HXpF69X)
 
 A [Termux](https://termux.com) X11 server add-on app.
