@@ -6,8 +6,7 @@
 > - Based on Termux:X11 1.03.03, commit `f380e28`.
 > - Tested on one phone only: OnePlus Nord (Adreno 620), Android 16, programs in a Debian 13 container.
 > - The app alone is not enough: it needs a Vulkan driver which shares its pictures as dma-bufs. Mesa's Turnip on KGSL needs changes for that too; the tests used a patched Mesa 26.3.3.
-> - Known limit: what a program draws without the GPU into the same window may be hidden or overwritten.
-> - Open question: whole-screen programs which do not wait for the screen sometimes fell to about a third of their speed. The cause is not known.
+> - A window which is partly covered, or into which a program also draws without the GPU, is copied like before.
 >
 > Please report problems with this branch here, not to the Termux:X11 developers.
 
