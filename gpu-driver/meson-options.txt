@@ -1,0 +1,1 @@
+--cross-file cross.ini --prefix=/opt/mesa-kgsl --libdir=lib --buildtype=release -Dstrip=true -Dplatforms=x11 -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl -Dgallium-drivers=zink -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Degl=enabled -Dglx=dri -Dgbm=disabled -Dglvnd=enabled -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dbuild-tests=false

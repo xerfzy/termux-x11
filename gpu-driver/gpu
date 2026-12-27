@@ -1,0 +1,16 @@
+#!/bin/sh
+# Run a program with the GPU drivers in /opt/mesa-kgsl: gpu ./demo
+M=/opt/mesa-kgsl
+[ -r /run/droidspaces.env ] && . /run/droidspaces.env
+export VK_DRIVER_FILES=$M/share/vulkan/icd.d/freedreno_icd.aarch64.json
+export LD_LIBRARY_PATH=$M/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export LIBGL_DRIVERS_PATH=$M/lib/dri __GLX_VENDOR_LIBRARY_NAME=mesa
+export __EGL_VENDOR_LIBRARY_FILENAMES=$M/share/glvnd/egl_vendor.d/50_mesa.json
+export MESA_LOADER_DRIVER_OVERRIDE=zink
+# Termux:X11 1.03.01 (2026-12-25) crashes when asked for picture layouts. This skips the question.
+export vk_x11_ignore_suboptimal=true
+# The CPU copies each finished picture to the screen. Direct sharing fails with this server.
+export MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG-sw}
+# Lets Zink start although the server offers no GPU device.
+export LIBGL_KOPPER_DRI2=1
+exec "$@"

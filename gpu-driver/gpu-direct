@@ -1,0 +1,12 @@
+#!/bin/sh
+# Like gpu, but pictures go to the screen without a CPU copy.
+# gpu-direct ./demo          in its own window
+# gpu-direct --full ./demo   first window covers the screen, also after turning the phone
+D=/opt/mesa-kgsl-direct
+[ -r /run/droidspaces.env ] && . /run/droidspaces.env
+if [ "$1" = --full ]; then
+	shift
+	"$D/fullscreen" >/dev/null &
+fi
+export MESA_VK_WSI_DEBUG=
+exec gpu env VK_DRIVER_FILES=$D/icd.json "$@"

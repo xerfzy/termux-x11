@@ -1,0 +1,118 @@
+--- a/meson.build
++++ b/meson.build
+@@ -814,11 +814,15 @@
+ 
+ allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
+ 
++# Showing dma-buf images through X11 needs libdrm, also when the kernel driver
++# is KGSL and there is no DRM device.
++with_kgsl_x11 = with_freedreno_vk and freedreno_kmds.contains('kgsl') and with_platform_x11 and not with_platform_android
++
+ with_gallium_drisw_kms = false
+-if system_has_kms_drm
++if system_has_kms_drm or with_kgsl_x11
+   dep_libdrm = dependency(
+     'libdrm', version : '>=' + _drm_ver,
+-    required : with_dri2 or with_dri or with_gbm,
++    required : with_dri2 or with_dri or with_gbm or with_kgsl_x11,
+     allow_fallback: allow_fallback_for_libdrm,
+     default_options : {
+       'auto_features' : 'disabled',
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -165,6 +165,12 @@
+ 
+    bool sw;
+ 
++   /* Set to true if the kernel driver cannot attach fences to a dma-buf.
++    * Presenting then waits on the CPU until the GPU has finished the image,
++    * because the window system has no other way to know.
++    */
++   bool wait_before_present;
++
+    /* Set to true if the implementation is ok with linear WSI images. */
+    bool wants_linear;
+ 
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2885,7 +2885,9 @@
+ #endif
+       }
+ 
+-      if (wsi->sw) {
++      if (wsi->sw || (wsi->wait_before_present &&
++                      !swapchain->image_info.explicit_sync &&
++                      swapchain->dma_buf_semaphore == VK_NULL_HANDLE)) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1799,7 +1799,8 @@
+        !wsi_device->x11.ignore_suboptimal)
+       options |= XCB_PRESENT_OPTION_SUBOPTIMAL;
+ 
+-   xshmfence_reset(image->shm_fence);
++   if (image->shm_fence)
++      xshmfence_reset(image->shm_fence);
+ 
+    if (!chain->base.image_info.explicit_sync) {
+       ++chain->sent_image_count;
+@@ -2773,11 +2774,24 @@
+       goto fail_shmfence_alloc;
+ 
+    image->sync_fence = xcb_generate_id(chain->conn);
+-   xcb_dri3_fence_from_fd(chain->conn,
+-                          image->pixmap,
+-                          image->sync_fence,
+-                          false,
+-                          fence_fd);
++   /* Check this request on its own. A server in another security domain may
++    * not be allowed to receive the fence, and the kernel then also drops every
++    * file descriptor behind it in the same message.
++    */
++   cookie = xcb_dri3_fence_from_fd_checked(chain->conn,
++                                           image->pixmap,
++                                           image->sync_fence,
++                                           false,
++                                           fence_fd);
++   error = xcb_request_check(chain->conn, cookie);
++   if (error != NULL) {
++      /* Go on without a fence: PresentIdleNotify says when the image is free. */
++      free(error);
++      xshmfence_unmap_shm(image->shm_fence);
++      image->shm_fence = NULL;
++      image->sync_fence = XCB_NONE;
++      return VK_SUCCESS;
++   }
+ 
+    xshmfence_trigger(image->shm_fence);
+    return VK_SUCCESS;
+@@ -2806,9 +2820,11 @@
+    xcb_void_cookie_t cookie;
+    if (!chain->base.wsi->sw || chain->has_mit_shm) {
+ #ifdef HAVE_X11_DRM
+-      cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
+-      xcb_discard_reply(chain->conn, cookie.sequence);
+-      xshmfence_unmap_shm(image->shm_fence);
++      if (image->shm_fence) {
++         cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
++         xcb_discard_reply(chain->conn, cookie.sequence);
++         xshmfence_unmap_shm(image->shm_fence);
++      }
+ #endif
+ 
+       cookie = xcb_free_pixmap(chain->conn, image->pixmap);
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -53,6 +53,10 @@
+    physical_device->wsi_device.can_present_on_device =
+       tu_wsi_can_present_on_device;
+ 
++   /* KGSL ignores wsi_memory_allocate_info::implicit_sync. */
++   physical_device->wsi_device.wait_before_present =
++      strcmp(physical_device->instance->knl->name, "kgsl") == 0;
++
+    physical_device->vk.wsi_device = &physical_device->wsi_device;
+ 
+    return VK_SUCCESS;

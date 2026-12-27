@@ -1,0 +1,16 @@
+[binaries]
+c = ['clang','--target=aarch64-linux-gnu','--sysroot=@WORK@/sysroot','--gcc-install-dir=@WORK@/sysroot/usr/lib/gcc/aarch64-linux-gnu/14']
+cpp = ['clang++','--target=aarch64-linux-gnu','--sysroot=@WORK@/sysroot','--gcc-install-dir=@WORK@/sysroot/usr/lib/gcc/aarch64-linux-gnu/14']
+c_ld = 'lld'
+cpp_ld = 'lld'
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+pkg-config = 'pkg-config'
+[properties]
+sys_root = '@WORK@/sysroot'
+pkg_config_libdir = '@WORK@/sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:@WORK@/sysroot/usr/share/pkgconfig'
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
