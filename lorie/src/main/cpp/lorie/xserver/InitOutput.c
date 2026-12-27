@@ -104,6 +104,8 @@ typedef struct {
     } overlays[8];
     int numOverlays;
     Bool copyingOverlay;
+    DamagePtr flipDamage; // what is drawn into the pixmap shown instead of the root window
+    DamagePtr overlayDamage; // reports drawing into the root window before it happens
     UnrealizeWindowProcPtr UnrealizeWindow;
     SourceValidateProcPtr SourceValidate;
     GetImageProcPtr GetImage;
@@ -488,6 +490,7 @@ static miPointerScreenFuncRec loriePointerCursorFuncs = {
 static void loriePerformVblanks(void);
 static void lorieFinishFlip(void);
 static void lorieCheckOverlays(void);
+static void lorieWatchRootPixmap(PixmapPtr pixmap);
 static void lorieCollectDamage(void);
 
 static void lorieRequestLockTake(void) {
@@ -572,6 +575,11 @@ static void lorieCollectDamage(void) {
     PixmapPtr root = pScreenPtr && pScreenPtr->root ? pScreenPtr->GetWindowPixmap(pScreenPtr->root) : NULL;
     LoriePixmapPriv* priv = root ? exaGetPixmapDriverPrivate(root) : NULL;
 
+    if (pvfb->flipDamage && RegionNotEmpty(DamageRegion(pvfb->flipDamage))) {
+        DamageEmpty(pvfb->flipDamage);
+        pvfb->state->drawRequested = TRUE;
+    }
+
     if (!priv || !priv->buffer || !RegionNotEmpty(DamageRegion(pvfb->damage)))
         return;
 
@@ -641,6 +649,8 @@ static Bool lorieCreateScreenResources(ScreenPtr pScreen) {
         FatalError("Couldn't setup damage\n");
 
     DamageRegister(&(*pScreen->GetScreenPixmap)(pScreen)->drawable, pvfb->damage);
+    pvfb->overlayDamage = NULL; // the old one is gone with its screen
+    lorieWatchRootPixmap((*pScreen->GetScreenPixmap)(pScreen));
     pvfb->fpsTimer = TimerSet(NULL, 0, 5000, lorieFramecounter, pScreen);
     lorieSendHeartbeat();
     TimerSet(NULL, 0, 1000, lorieHeartbeat, NULL);
@@ -659,11 +669,26 @@ static Bool lorieCloseScreen(ScreenPtr pScreen) {
     return pScreen->CloseScreen(pScreen);
 }
 
+static void lorieFlipDamageDestroyed(__unused DamagePtr damage, __unused void *closure) {
+    pvfb->flipDamage = NULL;
+}
+
+// A client can draw into its window without the GPU while its own pixmap is on the screen
+static void lorieWatchFlipPixmap(PixmapPtr pixmap) {
+    if (pvfb->flipDamage) {
+        DamageUnregister(pvfb->flipDamage);
+        DamageDestroy(pvfb->flipDamage);
+    }
+    if (pixmap && pixmap != pScreenPtr->GetScreenPixmap(pScreenPtr) && (pvfb->flipDamage = DamageCreate(NULL, lorieFlipDamageDestroyed, DamageReportNone, TRUE, pScreenPtr, NULL)))
+        DamageRegister(&pixmap->drawable, pvfb->flipDamage);
+}
+
 void lorieSetWindowPixmap(WindowPtr pWindow, PixmapPtr newPixmap) {
     bool isRoot = pWindow == pScreenPtr->root;
     PixmapPtr oldPixmap = isRoot ? pScreenPtr->GetWindowPixmap(pWindow) : NULL;
     LoriePixmapPriv *old, *new;
     if (isRoot) {
+        lorieWatchFlipPixmap(newPixmap);
         lorieRequestLockTake(); // the renderer locks the root window buffer too
         old = LORIE_PIXMAP_PRIV_FROM_PIXMAP(oldPixmap);
         new = LORIE_PIXMAP_PRIV_FROM_PIXMAP(newPixmap);
@@ -727,6 +752,7 @@ static Bool lorieRRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height,
         FatalError("Couldn't setup damage\n");
 
     DamageRegister(&newPixmap->drawable, pvfb->damage);
+    lorieWatchRootPixmap(newPixmap);
 
     if (oldPixmap) {
         GCPtr gc = GetScratchGC(newPixmap->drawable.depth, pScreen);
@@ -1107,6 +1133,44 @@ static void lorieCheckOverlays(void) {
     }
 }
 
+// Called right before something is drawn into the root window, also by a client which draws into its window without the GPU.
+// The picture has to be there first, and the renderer must not draw it over the result.
+static void lorieDrawingUnderOverlay(DamagePtr damage, RegionPtr region, __unused void *closure) {
+    BoxRec box;
+    DamageEmpty(damage);
+    if (!pvfb->numOverlays || pvfb->copyingOverlay)
+        return;
+
+    for (int n = 0; n < ARRAY_SIZE(pvfb->overlays); n++)
+        // A window which is just being moved, resized or covered is left to lorieCheckOverlays
+        if (pvfb->overlays[n].window && RegionContainsRect(region, &pvfb->overlays[n].box) != rgnOUT
+            && lorieCanOverlay(pvfb->overlays[n].window, pvfb->overlays[n].pixmap, &box) && memcmp(&box, &pvfb->overlays[n].box, sizeof(box)) == 0)
+            lorieRemoveOverlay(n, TRUE);
+}
+
+static void lorieWatchRootPixmap(PixmapPtr pixmap) {
+    if (pvfb->overlayDamage) {
+        DamageUnregister(pvfb->overlayDamage);
+        DamageDestroy(pvfb->overlayDamage);
+    }
+    pvfb->overlayDamage = DamageCreate(lorieDrawingUnderOverlay, NULL, DamageReportRawRegion, TRUE, pixmap->drawable.pScreen, NULL);
+    if (!pvfb->overlayDamage)
+        FatalError("Couldn't setup damage\n");
+    DamageRegister(&pixmap->drawable, pvfb->overlayDamage);
+}
+
+// Tells clients which watch the screen that the window has changed. Nothing was drawn, so the root window needs no redraw.
+static void lorieReportOverlay(WindowPtr window) {
+    RegionRec before;
+    RegionNull(&before);
+    RegionCopy(&before, DamageRegion(pvfb->damage));
+    pvfb->copyingOverlay = TRUE;
+    DamageDamageRegion(&window->drawable, &window->clipList);
+    pvfb->copyingOverlay = FALSE;
+    RegionCopy(DamageRegion(pvfb->damage), &before);
+    RegionUninit(&before);
+}
+
 // Shows the pixmap of a window without copying it. The client gets it back when the next one is shown.
 static Bool loriePresentOverlay(present_vblank_ptr vblank) {
     LoriePixmapPriv* priv = LORIE_PIXMAP_PRIV_FROM_PIXMAP(vblank->pixmap);
@@ -1124,6 +1188,9 @@ static Bool loriePresentOverlay(present_vblank_ptr vblank) {
     }
     if (slot < 0)
         return FALSE;
+
+    if (!pvfb->overlays[slot].window && vblank->update && RegionContainsRect(vblank->update, &(BoxRec) { 0, 0, window->drawable.width, window->drawable.height }) != rgnIN)
+        return FALSE; // the rest of the window may show something drawn without the GPU
 
     if (vblank->valid || vblank->x_off || vblank->y_off || vblank->release_syncobj || !priv || !priv->buffer || priv->mem || !priv->imported
         || !lorieCanOverlay(window, vblank->pixmap, &box) || !LorieBuffer_canImport(priv->buffer)) {
@@ -1152,6 +1219,7 @@ static Bool loriePresentOverlay(present_vblank_ptr vblank) {
         lorieReleaseOverlayPixmap(oldWindow, oldPixmap, oldSerial, oldFence);
     else
         pvfb->numOverlays++;
+    lorieReportOverlay(window);
     return TRUE;
 }
 
